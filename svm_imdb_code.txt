@@ -1,0 +1,769 @@
+# ============================================================
+# Imports & Basic Setup
+# ============================================================
+
+import numpy as np
+import pandas as pd
+
+from sklearn.model_selection import train_test_split, StratifiedKFold, GridSearchCV
+from sklearn.pipeline import Pipeline
+from sklearn.feature_extraction.text import TfidfVectorizer, CountVectorizer
+from sklearn.svm import SVC
+from sklearn.multiclass import OneVsOneClassifier
+from sklearn.metrics import (
+    accuracy_score, balanced_accuracy_score,
+    precision_score, f1_score,
+    confusion_matrix, classification_report, make_scorer
+)
+from joblib import Memory
+import matplotlib.pyplot as plt
+
+
+RANDOM_STATE = 42
+
+pd.set_option("display.max_rows", 300)
+pd.set_option("display.max_columns", 200)
+pd.set_option("display.max_colwidth", None)
+
+
+
+
+# ============================================================
+# Download & Load Dataset (kagglehub)
+# ============================================================
+
+import kagglehub
+
+src = kagglehub.dataset_download("ebiswas/imdb-review-dataset")
+print("Downloaded to:", src)
+
+DATASET_PATH = src
+DATA_FILE = f"{DATASET_PATH}/sample.json"
+df = pd.read_json(DATA_FILE, lines=True)
+
+
+# ============================================================
+# Fix JSON Orientation (transpose required)
+# ============================================================
+
+df = df.T
+df = df[0].apply(pd.Series)
+print("Data shape after JSON normalization:", df.shape)
+display(df.head(3))
+
+
+# ============================================================
+# Basic Cleaning & Labeling
+# ============================================================
+
+df = df[["review_detail", "rating"]].dropna()
+df["review_detail"] = df["review_detail"].astype(str)
+df["rating"] = pd.to_numeric(df["rating"], errors="coerce")
+df = df.dropna(subset=["rating"])
+
+def rating_to_class(r):
+    r = int(r)
+    if 8 <= r <= 10:
+        return "Good"
+    elif 4 <= r <= 7:
+        return "Average"
+    else:
+        return "Bad"
+
+df["label"] = df["rating"].apply(rating_to_class)
+
+
+# ============================================================
+# Sample dataset
+# ============================================================
+
+DATA_N = 50000
+DATA_N = min(DATA_N, len(df))
+
+if DATA_N < len(df):
+    df, _ = train_test_split(
+        df,
+        train_size=DATA_N,
+        random_state=RANDOM_STATE,
+        stratify=df["label"]
+    )
+
+
+class_dist = df["label"].value_counts().to_frame(name="count")
+class_dist["percent"] = df["label"].value_counts(normalize=True).round(4)
+class_dist = class_dist.reset_index().rename(columns={"index": "class"})
+print("\nClass SAMPLE distribution:")
+display(class_dist)
+
+
+# ============================================================
+# Train/Test Split (FIXED Test Split)
+# ============================================================
+
+MODEL_TO_RUN = "linear"   # "linear" or "poly"
+
+TEST_SIZE      = 0.20
+
+df = df.reset_index(drop=True)
+
+
+df_train, df_test = train_test_split(
+    df,
+    test_size=TEST_SIZE,
+    random_state=RANDOM_STATE,
+    stratify=df["label"]
+)
+
+
+X_train = df_train["review_detail"].values
+y_train = df_train["label"].values
+
+X_test  = df_test["review_detail"].values
+y_test  = df_test["label"].values
+
+print(f"\nMODEL_TO_RUN: {MODEL_TO_RUN}")
+print(f"Train size: {len(X_train)} | Test size: {len(X_test)}")
+
+
+# ============================================================
+# Vocabulary BEFORE filtering (train-only baseline)
+# ============================================================
+
+cv_raw = CountVectorizer(
+    lowercase=True,
+    strip_accents="unicode",
+    ngram_range=(1, 2)  
+)
+
+cv_raw.fit(X_train)
+
+raw_vocab_size = len(cv_raw.vocabulary_)
+print("True raw vocabulary size:", raw_vocab_size)
+
+
+# ============================================================
+# Pipeline & GridSearchCV
+# ============================================================
+
+memory = Memory(location="pipeline_cache", verbose=0)
+
+
+pipeline = Pipeline(
+    steps=[
+        ("tfidf", TfidfVectorizer(
+            lowercase=True,
+            strip_accents="unicode",
+            dtype=np.float32,
+            ngram_range=(1, 2)
+        )),
+        ("clf", OneVsOneClassifier(SVC(class_weight="balanced", cache_size=1500, shrinking=False)))
+    ],
+    memory=memory
+)
+
+
+scoring = {
+      "balanced_accuracy": "balanced_accuracy",
+    "precision_macro": make_scorer(precision_score, average="macro", zero_division=0),
+    "f1_macro": make_scorer(f1_score, average="macro", zero_division=0),
+    "f1_weighted": make_scorer(f1_score, average="weighted", zero_division=0),
+}
+refit_metric = "f1_macro"
+
+param_grid = [
+    {
+        "tfidf__min_df": [0.001],
+        "tfidf__max_df": [0.90],
+        "tfidf__max_features": [20000,30000],
+        "clf__estimator__kernel": ["linear"],
+        "clf__estimator__C": [0.1, 1.0, 10.0],
+    },
+    {
+        "tfidf__min_df": [0.001],
+        "tfidf__max_df": [0.90],
+        "tfidf__max_features": [20000,30000],
+        "clf__estimator__kernel": ["poly"],
+        "clf__estimator__gamma": [1.0],
+        "clf__estimator__degree": [2],
+        "clf__estimator__coef0": [0.0, 1.0],
+         "clf__estimator__C": [0.1, 1.0, 10.0],
+    }
+]
+
+
+param_grid = [param_grid[0]] if MODEL_TO_RUN == "linear" else [param_grid[1]]
+
+cv = StratifiedKFold(n_splits=3, shuffle=True, random_state=RANDOM_STATE)
+
+grid = GridSearchCV(
+    estimator=pipeline,
+    param_grid=param_grid,
+    scoring=scoring,
+    refit=refit_metric,
+    cv=cv,
+    n_jobs=2,
+    verbose=3,
+    return_train_score=False
+)
+
+grid.fit(X_train, y_train)
+
+
+# ============================================================
+# CV Results Table + Tie-break by simplicity hierarchy
+# Hierarchy: max_features (smaller), min_df (larger), max_df (smaller),
+#           degree (smaller), coef0 (smaller), C (smaller)
+# ============================================================
+
+results = pd.DataFrame(grid.cv_results_)
+params_df = results["params"].apply(pd.Series)
+
+
+kernel = params_df["clf__estimator__kernel"].astype(str)
+
+C = params_df["clf__estimator__C"].astype(float)
+
+degree = params_df.get("clf__estimator__degree")
+coef0 = params_df.get("clf__estimator__coef0")
+
+def make_hyper(k, c, d=None, c0=None):
+    if k == "linear":
+        return f"C={c:g}"
+    return f"C={c:g}, degree={int(d)}, coef0={float(c0):g}"
+
+hyper = []
+for i in range(len(results)):
+    k = kernel.iloc[i]
+    c = C.iloc[i]
+    if k == "linear":
+        hyper.append(make_hyper(k, c))
+    else:
+        d = degree.iloc[i]
+        c0 = coef0.iloc[i]
+        hyper.append(make_hyper(k, c, d, c0))
+
+for m in scoring.keys():
+    results[f"{m}_mean"] = results[f"mean_test_{m}"].astype(float)
+    results[f"{m}_std"] = results[f"std_test_{m}"].astype(float)
+    results[m] = (
+        results[f"{m}_mean"].map(lambda x: f"{x:.4f}")
+        + " ± "
+        + results[f"{m}_std"].map(lambda x: f"{x:.4f}")
+    )
+
+cv_table = pd.DataFrame({
+    "Kernel": kernel,
+    "Hyperparameters": hyper,
+    "max_features": params_df["tfidf__max_features"].astype(int),
+    "min_df": params_df["tfidf__min_df"].astype(float),
+    "max_df": params_df["tfidf__max_df"].astype(float),
+    **{m: results[m] for m in scoring.keys()},
+})
+
+cv_table["_score"] = results[f"{refit_metric}_mean"]
+cv_table["_C"] = C.values
+
+cv_table["_degree"] = np.inf
+cv_table["_coef0"] = np.inf
+
+if "clf__estimator__degree" in params_df.columns:
+    cv_table.loc[cv_table["Kernel"] == "poly", "_degree"] = (
+        params_df.loc[cv_table["Kernel"] == "poly", "clf__estimator__degree"]
+        .astype(float)
+        .values
+    )
+
+if "clf__estimator__coef0" in params_df.columns:
+    cv_table.loc[cv_table["Kernel"] == "poly", "_coef0"] = (
+        params_df.loc[cv_table["Kernel"] == "poly", "clf__estimator__coef0"]
+        .astype(float)
+        .values
+    )
+
+best_score = cv_table["_score"].max()
+TOL = 1e-4
+cands = cv_table[np.abs(cv_table["_score"] - best_score) <= TOL].copy()
+
+print(f"Best CV macro-F1: {best_score:.6f} | TOL: {TOL} | Candidates: {len(cands)}")
+
+
+cands = cands.sort_values(
+    by=["max_features", "min_df", "max_df", "_degree", "_coef0", "_C"],
+    ascending=[True, False, True, True, True, True])
+
+chosen = cands.iloc[0]
+print("\nSelected model (best score; simplest if tie):")
+display(pd.DataFrame([{
+    "Kernel": chosen["Kernel"],
+    "Hyperparameters": chosen["Hyperparameters"],
+    "max_features": int(chosen["max_features"]),
+    "min_df": float(chosen["min_df"]),
+    "max_df": float(chosen["max_df"]),
+    "CV f1_macro (mean)": float(chosen["_score"]),
+}]))
+
+chosen_params = {
+    "tfidf__min_df": float(chosen["min_df"]),
+    "tfidf__max_df": float(chosen["max_df"]),
+    "tfidf__max_features": int(chosen["max_features"]),
+    "clf__estimator__C": float(chosen["_C"]),
+    "clf__estimator__kernel": str(chosen["Kernel"]),
+}
+
+if MODEL_TO_RUN != "linear": 
+    chosen_params["clf__estimator__degree"] = int(chosen["_degree"])
+    chosen_params["clf__estimator__coef0"] = float(chosen["_coef0"])
+
+
+
+print("\n" + "="*60)
+print("MODEL CONFIGURATION SUMMARY")
+print("="*60)
+
+print("MODEL_TO_RUN:", MODEL_TO_RUN)
+print(f"Train size used: {len(X_train)} | Test size: {len(X_test)}")
+
+
+
+print("\nGridSearchCV best params (by f1_macro only):")
+print(dict(sorted(grid.best_params_.items())))
+
+print("\nChosen params AFTER simplicity hierarchy:")
+print(dict(sorted(chosen_params.items())))
+
+
+
+print("="*60 + "\n")
+
+
+best_model = pipeline.set_params(**chosen_params).fit(X_train, y_train)
+
+cv_table_sorted = cv_table.sort_values("_score", ascending=False).copy()
+cv_table_sorted["Kernel"] = cv_table_sorted["Kernel"].replace({"poly":"Polynomial","linear":"Linear"})
+
+
+cv_table_sorted["C"] = cv_table_sorted["_C"]
+
+if MODEL_TO_RUN == "poly":
+    cv_table_sorted["degree"] = cv_table_sorted["_degree"].replace(np.inf, np.nan).astype("Int64")
+    cv_table_sorted["coef0"]  = cv_table_sorted["_coef0"].replace(np.inf, np.nan)
+
+
+cols = (
+    ["Kernel", "C", "max_features", "min_df", "max_df", *scoring.keys()]
+    if MODEL_TO_RUN == "linear"
+    else ["Kernel", "degree", "coef0", "C", "max_features", "min_df", "max_df", *scoring.keys()]
+)
+
+print("\nCV table (Top-5):")
+display(cv_table_sorted[cols].reset_index(drop=True).head(5))
+
+
+
+
+
+# ============================================================
+# Vocabulary AFTER filtering + comparison
+# ============================================================
+
+tfidf = best_model.named_steps["tfidf"]
+vocab_size = len(tfidf.vocabulary_)
+
+vocab_comparison = pd.DataFrame({
+    "Stage": ["Before filtering", "After filtering"],
+    "Vocabulary size": [raw_vocab_size, vocab_size]
+})
+print("\nVocabulary comparison:")
+display(vocab_comparison)
+
+
+# ============================================================
+# Terms removed by min_df / max_df + counts summary
+# ============================================================
+
+best_min_df = float(tfidf.get_params()["min_df"])
+best_max_df = float(tfidf.get_params()["max_df"])
+best_max_features = tfidf.get_params()["max_features"]
+
+cv_all = CountVectorizer(
+    lowercase=tfidf.get_params()["lowercase"],
+    strip_accents=tfidf.get_params()["strip_accents"],
+    ngram_range=tfidf.get_params()["ngram_range"]
+)
+X_train_counts = cv_all.fit_transform(X_train)
+
+df_docs = np.asarray((X_train_counts > 0).sum(axis=0)).ravel()
+terms = np.array(cv_all.get_feature_names_out())
+n_docs = X_train_counts.shape[0]
+df_pct = df_docs / n_docs
+
+df_terms = pd.DataFrame({"term": terms, "df_docs": df_docs, "df_pct": df_pct})
+
+removed_by_min_df = df_terms[df_terms["df_pct"] < best_min_df].copy()
+removed_by_max_df = df_terms[df_terms["df_pct"] > best_max_df].copy()
+passed_df = df_terms[(df_terms["df_pct"] >= best_min_df) & (df_terms["df_pct"] <= best_max_df)].copy()
+
+n_removed_min_df = removed_by_min_df.shape[0]
+n_removed_max_df = removed_by_max_df.shape[0]
+n_passed_df = passed_df.shape[0]
+n_removed_max_features = max(0, n_passed_df - vocab_size)
+
+print("Removed by min_df:", n_removed_min_df)
+print("Removed by max_df:", n_removed_max_df)
+print("Terms after df filtering:", n_passed_df)
+print("Removed by max_feature:", n_removed_max_features)
+
+# --- TOP 10 removed by min_df (rarest terms) ---
+top10_min = (
+    removed_by_min_df
+    .sort_values("df_pct", ascending=True)
+    .head(10)
+    .assign(reason="Removed by min_df (too rare)")
+)
+
+# --- TOP 10 removed by max_df (most frequent terms) ---
+top10_max = (
+    removed_by_max_df
+    .sort_values("df_pct", ascending=False)
+    .head(10)
+    .assign(reason="Removed by max_df (too frequent)")
+)
+
+def prettify(df):
+    df = df.copy()
+    df["df_pct"] = df["df_pct"].round(4)
+    df["ngram_type"] = np.where(df["term"].str.contains(" "), "bigram", "unigram")
+    return df[["reason", "ngram_type", "term", "df_docs", "df_pct"]].rename(
+        columns={
+            "df_docs": "doc_freq (#docs)",
+            "df_pct": "doc_freq (rel)"
+        }
+    )
+
+print("\nTop-10 terms removed by min_df (rarest):")
+display(prettify(top10_min))
+
+print("\nTop-10 terms removed by max_df (most frequent):")
+display(prettify(top10_max))
+
+# ============================================================
+# Terms that passed min/max_df but were removed by max_features
+# ============================================================
+
+maxfeat10 = pd.DataFrame(columns=["reason", "ngram_type", "term", "mean TF-IDF on TRAIN"])
+
+if best_max_features is not None:
+    tfidf_df_only = TfidfVectorizer(
+        lowercase=tfidf.get_params()["lowercase"],
+        strip_accents=tfidf.get_params()["strip_accents"],
+        ngram_range=tfidf.get_params()["ngram_range"],
+        min_df=best_min_df,
+        max_df=best_max_df,
+        max_features=None
+    )
+    X_train_tfidf_df_only = tfidf_df_only.fit_transform(X_train)
+
+    vocab_df_only = set(tfidf_df_only.vocabulary_.keys())
+    vocab_best = set(tfidf.vocabulary_.keys())
+    removed_by_max_features = vocab_df_only - vocab_best
+
+    if len(removed_by_max_features) > 0:
+        feat_all = np.array(tfidf_df_only.get_feature_names_out())
+        mean_tfidf_all = np.asarray(X_train_tfidf_df_only.mean(axis=0)).ravel()
+
+        df_all = pd.DataFrame({"term": feat_all, "mean_tfidf": mean_tfidf_all})
+        df_removed = df_all[df_all["term"].isin(removed_by_max_features)].copy()
+        top10_removed = df_removed.sort_values("mean_tfidf", ascending=False).head(10)
+
+        top10_removed["reason"] = "Removed by max_features (did not make top-p)"
+        top10_removed["ngram_type"] = np.where(top10_removed["term"].str.contains(" "), "bigram", "unigram")
+        top10_removed["mean TF-IDF on TRAIN"] = top10_removed["mean_tfidf"].map(lambda x: f"{x:.6f}")
+
+        maxfeat10 = top10_removed[["reason", "ngram_type", "term", "mean TF-IDF on TRAIN"]]
+
+print("\nTop-10 terms that passed min/max_df but were removed by max_features:")
+display(maxfeat10)
+
+
+# ============================================================
+# Top-10 terms by highest IDF
+# ============================================================
+
+feature_names = tfidf.get_feature_names_out()
+idf_values = tfidf.idf_
+
+top_idf_idx = np.argsort(idf_values)[::-1][:10]
+top10_idf = pd.DataFrame({
+    "reason": ["Top-10 by highest IDF"] * 10,
+    "ngram_type": np.where(pd.Series(feature_names[top_idf_idx]).str.contains(" "), "bigram", "unigram"),
+    "term": feature_names[top_idf_idx],
+    "idf": np.round(idf_values[top_idf_idx], 6)
+})
+
+print("\nTop-10 terms by highest IDF (rarer / more informative):")
+display(top10_idf)
+
+
+# ============================================================
+# Top-10 terms by highest MEAN TF-IDF
+# ============================================================
+
+X_train_tfidf = tfidf.transform(X_train)
+mean_tfidf = np.asarray(X_train_tfidf.mean(axis=0)).ravel()
+top_mean_idx = np.argsort(mean_tfidf)[::-1][:10]
+
+top10_mean_tfidf = pd.DataFrame({
+    "reason": ["Top-10 by highest MEAN TF-IDF"] * 10,
+    "ngram_type": np.where(pd.Series(feature_names[top_mean_idx]).str.contains(" "), "bigram", "unigram"),
+    "term": feature_names[top_mean_idx],
+    "mean_tfidf": np.round(mean_tfidf[top_mean_idx], 6)
+})
+
+print("\nTop-10 terms by highest MEAN TF-IDF:")
+display(top10_mean_tfidf)
+
+
+
+# ============================================================
+# Test Evaluation + Confusion Matrices
+# ============================================================
+
+y_pred = best_model.predict(X_test).copy()
+
+test_metrics = pd.DataFrame([{
+    "accuracy": accuracy_score(y_test, y_pred),
+    "balanced_accuracy": balanced_accuracy_score(y_test, y_pred),
+    "precision_macro": precision_score(y_test, y_pred, average="macro", zero_division=0),
+    "f1_macro": f1_score(y_test, y_pred, average="macro", zero_division=0),
+    "f1_weighted": f1_score(y_test, y_pred, average="weighted", zero_division=0),
+}]).round(4)
+
+print("\nTest metrics:")
+display(test_metrics)
+
+print("\nClassification report:")
+print(classification_report(y_test, y_pred, zero_division=0))
+
+labels_order = ["Bad", "Average", "Good"]
+cm = confusion_matrix(y_test, y_pred, labels=labels_order)
+cm_norm = confusion_matrix(y_test, y_pred, labels=labels_order, normalize="true")
+
+cm_df = pd.DataFrame(cm, index=labels_order, columns=labels_order)
+cm_df.index.name = "True label"
+cm_df.columns.name = "Predicted label"
+
+cm_norm_df = pd.DataFrame(cm_norm, index=labels_order, columns=labels_order).round(3)
+cm_norm_df.index.name = "True label"
+cm_norm_df.columns.name = "Predicted label"
+
+print("\nConfusion matrix (counts):")
+display(cm_df)
+
+print("\nConfusion matrix (normalized):")
+display(cm_norm_df)
+
+def plot_confusion_matrix(matrix, labels, title):
+    plt.figure()
+    plt.imshow(matrix, interpolation="nearest")
+    plt.title(title)
+    plt.colorbar()
+    ticks = np.arange(len(labels))
+    plt.xticks(ticks, labels, rotation=45)
+    plt.yticks(ticks, labels)
+    plt.xlabel("Predicted")
+    plt.ylabel("True")
+    plt.tight_layout()
+    plt.show()
+
+plot_confusion_matrix(cm, labels_order, "Confusion Matrix (Test) - Counts")
+plot_confusion_matrix(cm_norm, labels_order, "Confusion Matrix (Test) - Normalized")
+
+
+
+# ============================================================
+# Support Vectors per class (in Train set)
+# ============================================================
+
+
+ovo = best_model.named_steps["clf"]
+
+classes = np.array(ovo.classes_)
+
+pairs = [
+    (classes[i], classes[j])
+    for i in range(len(classes) - 1)
+    for j in range(i + 1, len(classes))
+]
+
+for est, (c1, c2) in zip(ovo.estimators_, pairs):
+    n_sv_total = est.support_vectors_.shape[0]
+    n_sv_c1, n_sv_c2 = est.n_support_
+    print(f"{c1} vs {c2}: total SV = {n_sv_total} "
+          f"( {c1}: {n_sv_c1}, {c2}: {n_sv_c2} )")
+
+
+
+# ============================================================
+# Tie - Break Analysis
+# ============================================================
+
+
+def ovo_votes_and_scores_from_pipeline(best_model, X_raw):
+    tfidf = best_model.named_steps["tfidf"]
+
+    X_vec = tfidf.transform(X_raw)
+
+    ovo = best_model.named_steps["clf"]
+    classes = np.array(ovo.classes_)
+
+    n_classes = len(classes)
+    n_samples = X_vec.shape[0]
+
+    votes  = np.zeros((n_samples, n_classes), dtype=int)
+    scores = np.zeros((n_samples, n_classes), dtype=float)
+
+
+    pairs = [(i, j) for i in range(n_classes - 1) for j in range(i + 1, n_classes)]
+
+    if len(pairs) != len(ovo.estimators_):
+        raise RuntimeError(f"Mismatch: {len(pairs)} pairs but {len(ovo.estimators_)} estimators_.")
+
+    for est, (i, j) in zip(ovo.estimators_, pairs):
+        s = est.decision_function(X_vec)
+
+  
+        pos_idx = j
+        neg_idx = i
+
+        pos_wins = (s >= 0)
+
+        votes[:, pos_idx] += pos_wins.astype(int)
+        votes[:, neg_idx] += (~pos_wins).astype(int)
+
+        scores[:, pos_idx] += s
+        scores[:, neg_idx] -= s
+
+    max_votes = votes.max(axis=1)
+    top_mask = (votes == max_votes[:, None])
+    tie_mask = (top_mask.sum(axis=1) > 1)
+
+    pred_by_votes = classes[votes.argmax(axis=1)]
+
+
+    return {
+        "classes": classes,
+        "votes": votes,
+        "scores": scores,
+        "tie_mask": tie_mask,
+        "pred_by_votes": pred_by_votes
+    }
+
+
+
+ovo_out = ovo_votes_and_scores_from_pipeline(best_model, X_test)
+
+votes = ovo_out["votes"]
+scores = ovo_out["scores"]
+tie_mask = ovo_out["tie_mask"]
+y_pred_votes = ovo_out["pred_by_votes"]
+classes = ovo_out["classes"]
+
+
+sorted_scores = np.sort(scores, axis=1)
+margin = sorted_scores[:, -1] - sorted_scores[:, -2]
+
+
+analysis_df = pd.DataFrame({
+    "text": X_test,
+    "y_true": y_test,
+    "y_pred_votes": y_pred_votes,
+    "y_pred": y_pred,              
+    "tie": tie_mask,
+    "margin": margin
+})
+analysis_df["is_error"] = analysis_df["y_true"] != analysis_df["y_pred"]
+
+print(f"Ties in test set: {tie_mask.sum()} / {len(X_test)}")
+
+n_right = analysis_df[(analysis_df["tie"]) & (~analysis_df["is_error"])].shape[0]
+n_wrong = analysis_df[(analysis_df["tie"]) & (analysis_df["is_error"])].shape[0]
+
+print(f"Correct predictions : {n_right}")
+print(f"Wrong predictions   : {n_wrong}")
+
+
+
+print("\nMost confident RIGHT predictions with TIE in OvO voting (largest margin) - top 5:")
+
+display(
+    analysis_df[(analysis_df["tie"]) & (~analysis_df["is_error"])]
+    .sort_values("margin", ascending=False)
+    .head(5)[["margin", "tie", "y_true", "y_pred", "text"]]
+)
+
+
+print("\nMost uncertain RIGHT predictions with TIE in OvO voting (smallest margin) - top 5:")
+display(analysis_df[ (analysis_df["tie"]) & (~analysis_df["is_error"])  ]
+        .sort_values("margin", ascending=True)
+        .head(5)[["margin", "tie", "y_true", "y_pred", "text"]])
+
+
+
+
+print("\nMost confident WRONG predictions with TIE in OvO voting (largest margin) - top 5:")
+
+display(
+    analysis_df[(analysis_df["tie"]) & (analysis_df["is_error"])]
+    .sort_values("margin", ascending=False)
+    .head(5)[["margin", "tie", "y_true", "y_pred", "text"]]
+)
+
+
+print("\nMost uncertain WRONG predictions with TIE in OvO voting (smallest margin) - top 5:")
+display(analysis_df[ (analysis_df["tie"]) & (analysis_df["is_error"])  ]
+        .sort_values("margin", ascending=True)
+        .head(5)[["margin", "tie", "y_true", "y_pred", "text"]])
+
+
+
+
+# ============================================================
+# Best terms of each class
+# ============================================================
+
+def ovo_top_terms_per_class_linear(model, topn):
+    vec = model.named_steps["tfidf"]
+    ovo = model.named_steps["clf"]
+
+    cls = np.array(ovo.classes_)
+    n_classes = len(cls)
+    feat = np.array(vec.get_feature_names_out())
+    n_feat = len(feat)
+
+    
+    agg = np.zeros((n_classes, n_feat), dtype=float)
+
+    pairs = [(i, j) for i in range(n_classes - 1) for j in range(i + 1, n_classes)]
+
+    for est, (i, j) in zip(ovo.estimators_, pairs):
+        w = est.coef_.toarray().ravel()
+        agg[j] += w                    
+        agg[i] -= w                    
+
+    out = {}
+    for k, c in enumerate(cls):
+        idx = np.argsort(agg[k])[::-1][:topn]
+        out[c] = pd.DataFrame({
+            "term": feat[idx],
+            "agg_weight": agg[k][idx]
+        })
+
+    return out
+
+
+if MODEL_TO_RUN == "linear" :
+  top_terms = ovo_top_terms_per_class_linear(best_model, topn=200)
+  display(top_terms["Good"].head(100))
+  display(top_terms["Average"].head(100))
+  display(top_terms["Bad"].head(100))
+  
